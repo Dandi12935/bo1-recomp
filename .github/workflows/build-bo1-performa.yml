@@ -1,0 +1,250 @@
+# Letakkan di fork: .github/workflows/build-bo1-performa.yml
+# Jalankan: tab Actions > BO1 Performa > Run workflow
+name: BO1 Performa
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Tag/branch source"
+        default: "v0.1.6"
+      fps:
+        description: "Batas FPS default"
+        type: choice
+        options: ["30", "40", "60","90"," 120"]
+        default: "60"
+      resolusi:
+        description: "Resolusi default (%)"
+        type: choice
+        options: ["60", "50", "70"]
+        default: "60"
+      suffix:
+        description: "Akhiran paket (.dev = pasang berdampingan dengan app asli)"
+        type: choice
+        options: [".dev", "tanpa"]
+        default: ".dev"
+
+      thinlto:
+        description: "ThinLTO untuk runtime"
+        type: choice
+        options: ["ON", "OFF"]
+        default: "ON"
+      cpu:
+        description: "Tuning CPU (cortex-a715 = Snapdragon 7 Gen 3)"
+        type: choice
+        options: ["cortex-a715", "generic"]
+        default: "cortex-a715"
+
+      layout:
+        description: "Layout tombol sentuh"
+        type: choice
+        options: ["fps", "asli"]
+        default: "fps"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      MW2_LTO: ${{ inputs.thinlto }}
+      MW2_VERSION_NAME: "0.1.6-performa"
+      MW2_VERSION_CODE: "10006"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Patch default (DOF off, shadow off, FPS, resolusi)
+        env:
+          FPS: ${{ inputs.fps }}
+          RES: ${{ inputs.resolusi }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          path = pathlib.Path("android/app/src/main/java/com/mw2/recomp/Prefs.kt")
+          text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+          fps = int(os.environ["FPS"])
+          res = int(os.environ["RES"]) / 100
+
+          def ganti(lama, baru):
+              global text
+              n = text.count(lama)
+              if n != 1:
+                  raise SystemExit(f"Patch gagal ({n} cocok): {lama}")
+              text = text.replace(lama, baru)
+
+          # DOF default mati
+          ganti("store.getBoolean(KEY_DEPTH_OF_FIELD, true)",
+                "store.getBoolean(KEY_DEPTH_OF_FIELD, false)")
+          # Shadow default mati (2 = off)
+          ganti("store.getInt(KEY_SUN_SHADOWS, 0)",
+                "store.getInt(KEY_SUN_SHADOWS, 2)")
+          # Resolusi default
+          ganti("if (it <= 0f) 0.7f else it",
+                f"if (it <= 0f) {res}f else it")
+          # Batas FPS diisi sekali saat pertama jalan, tetap bisa diubah di menu
+          ganti("""            forgetOldDefault()
+                      return store.getInt(KEY_FPS_LIMIT, 0)""".replace("\n                      ", "\n            "),
+                f"""            forgetOldDefault()
+                      if (!store.getBoolean("performaCap", false)) {{
+                          store.edit().putBoolean("performaCap", true)
+                              .putInt(KEY_FPS_LIMIT, {fps})
+                              .putBoolean(KEY_CAP_FOLLOWS_SCREEN, true).apply()
+                      }}
+                      return store.getInt(KEY_FPS_LIMIT, 0)""".replace("\n                      ", "\n            "))
+          path.write_text(text, encoding="utf-8")
+          print("Patch berhasil")
+          PY
+          git diff --stat
+
+      - name: Patch tuning CPU (runtime dan game library)
+        if: inputs.cpu != 'generic'
+        env:
+          CPU: ${{ inputs.cpu }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          path = pathlib.Path("android/app/build.gradle.kts")
+          text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+          tune = "-mtune=" + os.environ["CPU"]
+
+          def ganti(lama, baru):
+              global text
+              n = text.count(lama)
+              if n != 1:
+                  raise SystemExit(f"Patch gagal ({n} cocok): {lama}")
+              text = text.replace(lama, baru)
+
+          # Runtime (C dan C++)
+          baris = 'cppFlags += (setting("MW2_NATIVE_OPTIMISATION") ?: "-O3")'
+          ganti(baris, baris + f'\n                cppFlags += "{tune}"\n                cFlags += "{tune}"')
+          # Kode game yang dikompilasi di HP (kit.json)
+          ganti('"-O3", "-DNDEBUG", "-fPIC"', f'"-O3", "{tune}", "-DNDEBUG", "-fPIC"')
+          path.write_text(text, encoding="utf-8")
+          print("Tuning CPU diterapkan:", tune)
+          PY
+
+      - name: Patch layout sentuh ala game FPS
+        if: inputs.layout == 'fps'
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          base = pathlib.Path("android/app/src/main/java/com/mw2/recomp")
+
+          def baca(nama):
+              return (base / nama).read_text(encoding="utf-8").replace("\r\n", "\n")
+
+          def ganti(text, lama, baru):
+              n = text.count(lama)
+              if n != 1:
+                  raise SystemExit(f"Patch gagal ({n} cocok): {lama}")
+              return text.replace(lama, baru)
+
+          # id, jenis, nilai, label, x, y, ukuran dp, opsi tambahan
+          B, T = "ControlKind.BUTTON", "ControlKind.TRIGGER"
+          N = "NativeBridge."
+          tombol = [
+              ("look", "ControlKind.LOOK", "0", "Look", .75, .5, 560, "0.0f"),
+              ("stick", "ControlKind.STICK", "0", "LS", .17, .72, 150, "0.40f"),
+              ("right_stick", "ControlKind.STICK", "1", "RS", .72, .74, 145, "0.40f, visible = false"),
+              ("dpad", "ControlKind.DPAD", "0", "D-pad", .09, .14, 90, "0.35f"),
+              # Kanan: ibu jari dan telunjuk kanan
+              ("rt", T, "1", "FIRE", .855, .62, 84, "0.50f"),
+              ("lt", T, "0", "ADS", .93, .40, 58, "0.45f, toggle = true"),
+              ("a", B, N + "A", "JUMP", .935, .83, 58, "0.45f"),
+              ("b", B, N + "B", "DUDUK", .835, .86, 54, "0.45f"),
+              ("x", B, N + "X", "RELOAD", .73, .85, 54, "0.45f"),
+              ("y", B, N + "Y", "GANTI", .625, .87, 52, "0.45f"),
+              ("rb", B, N + "RB", "BOM", .735, .62, 50, "0.45f"),
+              ("lb", B, N + "LB", "FLASH", .775, .43, 48, "0.45f"),
+              ("r3", B, N + "R3", "PISAU", .925, .17, 52, "0.45f"),
+              # Kiri
+              ("rt2", T, "1", "FIRE", .07, .38, 62, "0.45f"),
+              ("l3", B, N + "L3", "LARI", .19, .37, 50, "0.45f"),
+              # Atas tengah
+              ("start", B, N + "START", "Start", .58, .07, 40, "0.35f"),
+              ("back", B, N + "BACK", "Back", .42, .07, 40, "0.35f"),
+              ("talk", B, N + "TALK", "Talk", .50, .07, 40, "0.35f, visible = false"),
+          ]
+          isi = "".join(
+              f'                ControlElement("{i}", {k}, {v}, "{l}", {x}f, {y}f, {s}f, {o}),\n'
+              for i, k, v, l, x, y, s, o in tombol)
+
+          text = baca("ControlLayout.kt")
+          text, n = re.subn(r"(mutableListOf\(\n).*?(\n            \)\n        \))",
+                            lambda m: m[1] + isi.rstrip("\n") + m[2], text, flags=re.S)
+          if n != 1:
+              raise SystemExit("Patch gagal: daftar tombol tidak ketemu")
+          # Nama file baru supaya layout lama yang tersimpan tidak menimpa
+          text = ganti(text, '"controls.json"', '"controls_fps.json"')
+          (base / "ControlLayout.kt").write_text(text, encoding="utf-8")
+
+          # Semua tombol aksi digambar bulat polos dengan label FPS
+          text = baca("TouchOverlayView.kt")
+          for lama, nama in [
+              ("val isFaceButton = isA || isB || isX || isY", "isFaceButton"),
+              ('val isRT = id == "rt"', "isRT"),
+              ('val isLT = id == "lt"', "isLT"),
+              ('val isBumper = id == "lb" || id == "rb"', "isBumper"),
+              ('val isThumbClick = id == "l3" || id == "r3"', "isThumbClick"),
+          ]:
+              text = ganti(text, lama, f"val {nama} = false")
+          (base / "TouchOverlayView.kt").write_text(text, encoding="utf-8")
+          print("Layout FPS diterapkan")
+          PY
+
+      - name: NDK dan CMake
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;28.2.13676358" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Dependensi
+        run: |
+          sudo apt-get update -qq > /dev/null || true
+          sudo apt-get install -y -qq ninja-build bison flex glslang-tools > /dev/null
+          python3 -m pip install --quiet meson==1.12.1 mako pyyaml packaging
+          REQUIRE_TURNIP_API29=1 bash android/fetch_deps.sh
+
+      - name: Keystore (opsional, dari Secrets)
+        env:
+          KS: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KS" ]; then
+            printf '%s' "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "MW2_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Tanpa keystore: dipakai debug key yang berubah tiap build"
+          fi
+
+      - name: Build APK
+        working-directory: android
+        env:
+          MW2_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          MW2_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          MW2_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SUFFIX: ${{ inputs.suffix }}
+        run: |
+          echo "sdk.dir=${ANDROID_HOME}" > local.properties
+          export MW2_BUILD_SHA="$(git rev-parse --short HEAD)"
+          [ "$SUFFIX" = "tanpa" ] && SUFFIX=""
+          bash ./gradlew --no-daemon :app:assembleBo1Tu0Release -PappSuffix="$SUFFIX"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp app/build/outputs/apk/bo1Tu0/release/*.apk "$RUNNER_TEMP/out/bo1-performa.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bo1-performa-apk
+          path: ${{ runner.temp }}/out/bo1-performa.apk
